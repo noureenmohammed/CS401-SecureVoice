@@ -12,10 +12,13 @@ import os
 import queue
 import time
 import tkinter as tk
-from tkinter import scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-from . import DEFAULT_PORT
+from . import DEFAULT_PORT, SAMPLE_RATE, SAMPLE_WIDTH
+from .audio import Recorder, audio_available, play_pcm
+from .gui_peer import to_mono16k
 from .mitm import DIR_LABEL, MitmProxy
+from .protocol import load_wav
 
 if os.name == "nt":
     try:
@@ -107,15 +110,51 @@ class MitmApp:
         ttk.Button(active, text="TAMPER next 3 packets", command=lambda: self._do("tamper")).pack(fill="x")
         ttk.Button(active, text="DROP next 3 packets", command=lambda: self._do("drop")).pack(fill="x", pady=2)
         ttk.Button(active, text="REPLAY last packet", command=lambda: self._do("replay")).pack(fill="x")
-        ttk.Button(active, text="INJECT forged text", command=lambda: self._do("inject")).pack(fill="x", pady=2)
+        ttk.Label(active, text="Forged text to inject:").pack(anchor="w", pady=(4, 0))
+        self.inject_var = tk.StringVar(self.root, value="INJECTED BY MITM")
+        ttk.Entry(active, textvariable=self.inject_var).pack(fill="x")
+        ttk.Button(active, text="INJECT this text", command=lambda: self._do("inject")).pack(fill="x", pady=2)
+
+        # ---- live ON/OFF state of each active attack (for the selected direction) ----
+        state = ttk.LabelFrame(left, text="Active attack state (selected direction)", padding=8)
+        state.pack(fill="x", pady=(8, 0))
+        self.ind = {}
+        self._fired = {"replay": 0.0, "inject": 0.0}
+        for key, lab in (("tamper", "TAMPER"), ("drop", "DROP"),
+                         ("replay", "REPLAY"), ("inject", "INJECT"), ("cut", "CUT")):
+            row = ttk.Frame(state)
+            row.pack(fill="x")
+            dot = tk.Label(row, text="●", fg="#888", font=("Segoe UI", 12))
+            dot.pack(side="left")
+            txt = ttk.Label(row, text=f"{lab}: off")
+            txt.pack(side="left", padx=(4, 0))
+            self.ind[key] = (dot, txt, lab)
 
         hij = ttk.LabelFrame(left, text="4. Hijack + voice impersonation", padding=8)
         hij.pack(fill="x", pady=(8, 0))
         ttk.Label(hij, text="(needs INSIDER passphrase + captured voice)",
                   foreground="#777").pack(anchor="w")
-        ttk.Button(hij, text="CUT the Sender", command=lambda: self._do("cut")).pack(fill="x", pady=(4, 0))
-        ttk.Button(hij, text="CUT & IMPERSONATE (sender's own voice)",
-                   command=lambda: self._do("impersonate")).pack(fill="x", pady=2)
+        self.cut_btn = ttk.Button(hij, text="CUT the Sender", command=lambda: self._do("cut"))
+        self.cut_btn.pack(fill="x", pady=(4, 0))
+
+        # ---- choose the fake voice that will be sent to the receiver ----
+        self._fake_pcm: bytes = b""
+        self.fake_recorder: Recorder | None = None
+        self.fake_buf = bytearray()
+        fv = ttk.Frame(hij)
+        fv.pack(fill="x", pady=(4, 0))
+        ttk.Label(fv, text="Fake voice:").pack(side="left")
+        self.fake_rec_btn = ttk.Button(fv, text="● Record", width=9, command=self._toggle_fake_rec)
+        self.fake_rec_btn.pack(side="left", padx=2)
+        ttk.Button(fv, text="Load WAV...", width=10, command=self._load_fake).pack(side="left", padx=2)
+        ttk.Button(fv, text="▶", width=3, command=self._preview_fake).pack(side="left")
+        self.fake_lbl = ttk.Label(hij, text="using the SENDER's captured voice (default)",
+                                  foreground="#555")
+        self.fake_lbl.pack(anchor="w")
+        if not audio_available():
+            self.fake_rec_btn.configure(state="disabled")
+        ttk.Button(hij, text="CUT & IMPERSONATE",
+                   command=lambda: self._do("impersonate")).pack(fill="x", pady=(4, 2))
 
         statf = ttk.LabelFrame(right, text="Captured traffic", padding=8)
         statf.pack(fill="x")
@@ -169,7 +208,37 @@ class MitmApp:
                 f"tampered {s['s2c']['tampered']} dropped {s['s2c']['dropped']} "
                 f"replayed {s['s2c']['replayed']} injected {s['s2c']['injected']} "
                 f"decrypted {s['s2c']['decrypted']}"))
+        self._update_indicators()
+        if self.fake_recorder is not None:
+            secs = len(self.fake_buf) / (SAMPLE_RATE * SAMPLE_WIDTH)
+            self.fake_lbl.configure(text=f"recording fake voice... {secs:4.1f} s", foreground="#b00020")
         self.root.after(100, self._poll)
+
+    def _set_ind(self, key, on, text, colour):
+        dot, txt, _lab = self.ind[key]
+        dot.configure(fg=colour if on else "#888")
+        txt.configure(text=text)
+
+    def _update_indicators(self):
+        """Light up each active-attack indicator from the proxy's live state."""
+        d = self.dir_var.get()
+        if not self.proxy:
+            for key, (_dot, _txt, lab) in self.ind.items():
+                self._set_ind(key, False, f"{lab}: off", "#888")
+            return
+        t = self.proxy.tamper.get(d, 0)
+        self._set_ind("tamper", t > 0, f"TAMPER: ARMED ({t} left)" if t > 0 else "TAMPER: off", "#e67e22")
+        dr = self.proxy.drop.get(d, 0)
+        self._set_ind("drop", dr > 0, f"DROP: ARMED ({dr} left)" if dr > 0 else "DROP: off", "#e67e22")
+        now = time.time()
+        rf = now - self._fired["replay"] < 2.5
+        self._set_ind("replay", rf, "REPLAY: FIRED" if rf else "REPLAY: idle", "#b00020")
+        jf = now - self._fired["inject"] < 2.5
+        self._set_ind("inject", jf, "INJECT: FIRED" if jf else "INJECT: idle", "#b00020")
+        cut = bool(getattr(self.proxy, "hijacked", False))
+        self._set_ind("cut", cut, "CUT: ON (sender blocked)" if cut else "CUT: off", "#b00020")
+        if hasattr(self, "cut_btn"):
+            self.cut_btn.configure(text="RESTORE the Sender" if cut else "CUT the Sender")
 
     def _start(self):
         self._stop()
@@ -226,15 +295,69 @@ class MitmApp:
         elif action == "drop":
             self.proxy.arm_drop(d, 3)
         elif action == "replay":
+            self._fired["replay"] = time.time()
             self.proxy.replay(d)
         elif action == "inject":
-            self.proxy.inject_text(d)
+            self._fired["inject"] = time.time()
+            text = self.inject_var.get().strip() or "INJECTED BY MITM"
+            self.proxy.inject_text(d, text=text)
         elif action == "cut":
-            self.proxy.cut_connection()
+            if getattr(self.proxy, "hijacked", False):
+                self.proxy.restore_connection()
+            else:
+                self.proxy.cut_connection()
         elif action == "impersonate":
-            self.proxy.impersonate_sender()
+            self.proxy.impersonate_sender(pcm=self._fake_pcm or None)
+
+    # ------------------------------------------------------------------
+    # Fake voice for CUT & IMPERSONATE (what the receiver will hear)
+    # ------------------------------------------------------------------
+    def _set_fake(self, pcm: bytes, source: str):
+        self._fake_pcm = pcm
+        secs = len(pcm) / (SAMPLE_RATE * SAMPLE_WIDTH)
+        self.fake_lbl.configure(text=f"fake voice loaded: {source} ({secs:.1f}s) - will be sent",
+                                foreground="#8e44ad")
+
+    def _toggle_fake_rec(self):
+        if self.fake_recorder is None:
+            self.fake_buf = bytearray()
+            self.fake_recorder = Recorder(self.fake_buf.extend)
+            try:
+                self.fake_recorder.start()
+            except Exception as exc:
+                self.fake_recorder = None
+                messagebox.showerror("Microphone", str(exc))
+                return
+            self.fake_rec_btn.configure(text="■ Stop")
+            self.fake_lbl.configure(text="recording fake voice...", foreground="#b00020")
+        else:
+            self.fake_recorder.stop()
+            self.fake_recorder = None
+            self.fake_rec_btn.configure(text="● Record")
+            self._set_fake(bytes(self.fake_buf), "recorded")
+
+    def _load_fake(self):
+        path = filedialog.askopenfilename(filetypes=[("WAV audio", "*.wav")])
+        if not path:
+            return
+        try:
+            pcm, rate, ch, width = load_wav(path)
+            pcm = to_mono16k(pcm, rate, ch, width)
+        except Exception as exc:
+            messagebox.showerror("WAV", f"Cannot read {path}: {exc}")
+            return
+        self._set_fake(pcm, os.path.basename(path))
+
+    def _preview_fake(self):
+        if self._fake_pcm:
+            play_pcm(self._fake_pcm, SAMPLE_RATE, 1)
+        else:
+            messagebox.showinfo("Fake voice",
+                                "No fake voice loaded. CUT & IMPERSONATE will use the sender's captured voice.")
 
     def _on_close(self):
+        if self.fake_recorder:
+            self.fake_recorder.stop()
         self._stop()
         self.root.destroy()
 

@@ -28,6 +28,7 @@ if os.name == "nt":
         pass
 
 MAX_SECONDS = 60
+MIC_GAIN = 6.0          # visual sensitivity: amplify the displayed level/waveform so quiet speech shows
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -71,6 +72,9 @@ class PeerApp:
         self.rec_buf = bytearray()
         self.pending_pcm: bytes | None = None
         self.received: list[dict] = []
+        self._wave_cols: list[float] = []   # live waveform column heights (0..1)
+        self._rec_drawn = 0                 # bytes of rec_buf already turned into a column
+        self._clip_peak = 0.0               # peak level (0..1) of the last recorded/loaded clip
 
         self.root = tk.Tk()
         self.root.title(f"SecureVoiceAES - {self.title}")
@@ -172,6 +176,19 @@ class PeerApp:
         self.rec_lbl.pack(side="left", padx=8)
         self.progress = ttk.Progressbar(voice, maximum=1.0)
         self.progress.pack(fill="x", pady=(6, 0))
+
+        # ---- live mic-level meter + waveform (shows the mic is actually capturing) ----
+        meter = ttk.Frame(voice)
+        meter.pack(fill="x", pady=(4, 0))
+        ttk.Label(meter, text="Mic level").pack(side="left")
+        self.level = ttk.Progressbar(meter, maximum=100, length=170)
+        self.level.pack(side="left", padx=6)
+        self.level_lbl = ttk.Label(meter, text="—", width=26)
+        self.level_lbl.pack(side="left")
+        self.wave = tk.Canvas(voice, height=58, bg="#0b1020", highlightthickness=1,
+                              highlightbackground="#2a3350")
+        self.wave.pack(fill="x", pady=(4, 0))
+
         if not audio_available():
             self.rec_btn.configure(state="disabled")
             self.rec_lbl.configure(text="no audio device - use Load WAV")
@@ -226,6 +243,7 @@ class PeerApp:
             secs = len(self.rec_buf) / (SAMPLE_RATE * SAMPLE_WIDTH)
             self.rec_lbl.configure(text=f"recording... {secs:4.1f} s / {MAX_SECONDS}")
             self.progress["value"] = secs / MAX_SECONDS
+            self._update_mic_meter()
             if secs >= MAX_SECONDS:
                 self._toggle_record()
         if self.peer:
@@ -316,9 +334,78 @@ class PeerApp:
             return False
         return True
 
+    @staticmethod
+    def _peak(pcm: bytes) -> float:
+        """Peak amplitude of an int16 PCM buffer as a fraction 0..1 (0 = silence)."""
+        if not pcm:
+            return 0.0
+        arr = np.frombuffer(pcm, dtype=np.int16)
+        if arr.size == 0:
+            return 0.0
+        return float(np.max(np.abs(arr))) / 32768.0
+
+    def _reset_wave(self):
+        self._wave_cols = []
+        self._rec_drawn = 0
+        self.level["value"] = 0
+        if hasattr(self, "wave"):
+            self.wave.delete("all")
+
+    def _draw_wave(self):
+        """Redraw the scrolling waveform from the collected column heights."""
+        c = self.wave
+        c.delete("all")
+        w = max(c.winfo_width(), 1)
+        h = c.winfo_height()
+        mid = h / 2
+        c.create_line(0, mid, w, mid, fill="#2a3350")       # centre line
+        cols = self._wave_cols
+        if not cols:
+            return
+        n = len(cols)
+        step = max(w / n, 1.0)
+        for i, lvl in enumerate(cols):
+            x = i * step
+            half = lvl * (h / 2 - 2)
+            colour = "#27ae60" if lvl < 0.85 else "#e67e22"   # orange when near clipping
+            c.create_line(x, mid - half, x, mid + half, fill=colour)
+
+    def _draw_static_wave(self, pcm: bytes):
+        """Draw the whole clip's waveform (after Stop / Load WAV)."""
+        if not hasattr(self, "wave"):
+            return
+        arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        w = max(self.wave.winfo_width(), 120)
+        if arr.size < w:
+            self._wave_cols = [min(abs(float(x)) * MIC_GAIN, 1.0) for x in arr]
+        else:
+            cols = np.array_split(np.abs(arr), w)
+            self._wave_cols = [min(float(seg.max()) * MIC_GAIN, 1.0) if seg.size else 0.0
+                               for seg in cols]
+        self._draw_wave()
+
+    def _update_mic_meter(self):
+        """Called every poll while recording: read the new PCM and show level + waveform."""
+        new = bytes(self.rec_buf[self._rec_drawn:])
+        self._rec_drawn = len(self.rec_buf)
+        lvl = self._peak(new)                       # true peak 0..1
+        self._clip_peak = max(self._clip_peak, lvl)
+        shown = min(lvl * MIC_GAIN, 1.0)            # amplified for display sensitivity
+        self.level["value"] = round(shown * 100)
+        self.level_lbl.configure(
+            text=(f"{shown * 100:3.0f}%  ✓ mic OK" if lvl > 0.004
+                  else f"{shown * 100:3.0f}%  — very quiet"))
+        self._wave_cols.append(shown)
+        max_cols = max(int(self.wave.winfo_width()), 120)
+        if len(self._wave_cols) > max_cols:
+            self._wave_cols = self._wave_cols[-max_cols:]
+        self._draw_wave()
+
     def _toggle_record(self):
         if self.recorder is None:
             self.rec_buf = bytearray()
+            self._clip_peak = 0.0
+            self._reset_wave()
             self.recorder = Recorder(self.rec_buf.extend)
             try:
                 self.recorder.start()
@@ -333,7 +420,17 @@ class PeerApp:
             self.rec_btn.configure(text="● Record")
             self.pending_pcm = bytes(self.rec_buf)
             secs = len(self.pending_pcm) / (SAMPLE_RATE * SAMPLE_WIDTH)
-            self.rec_lbl.configure(text=f"recorded {secs:.1f} s - ready to send")
+            peak = self._peak(self.pending_pcm)
+            self.level["value"] = round(min(peak * MIC_GAIN, 1.0) * 100)
+            if peak < 0.01:
+                self.rec_lbl.configure(text=f"recorded {secs:.1f} s - SILENT (peak {peak*100:.0f}%)")
+                self.level_lbl.configure(text="⚠ no sound - check mic")
+                self._log(f"Recorded {secs:.1f}s but it is SILENT (peak {peak*100:.0f}%). "
+                          "Mic muted/too quiet, or wrong input device.", "alert")
+            else:
+                self.rec_lbl.configure(text=f"recorded {secs:.1f} s (peak {peak*100:.0f}%) - ready to send")
+                self.level_lbl.configure(text=f"{peak*100:.0f}% peak  ✓")
+            self._draw_static_wave(self.pending_pcm)
             self.progress["value"] = 0
 
     def _load_wav(self):
@@ -352,7 +449,13 @@ class PeerApp:
             self._log(f"WAV trimmed to {MAX_SECONDS} s.")
         self.pending_pcm = pcm
         self.pending_name = os.path.splitext(os.path.basename(path))[0]
-        self.rec_lbl.configure(text=f"{self.pending_name}: {len(pcm) / (SAMPLE_RATE * 2):.1f} s - ready")
+        peak = self._peak(pcm)
+        self.level["value"] = round(peak * 100)
+        self.level_lbl.configure(text=f"{peak*100:.0f}% peak  ✓" if peak >= 0.02
+                                 else "⚠ file is silent")
+        self.rec_lbl.configure(
+            text=f"{self.pending_name}: {len(pcm) / (SAMPLE_RATE * 2):.1f} s (peak {peak*100:.0f}%) - ready")
+        self._draw_static_wave(pcm)
 
     def _preview(self):
         if self.pending_pcm:

@@ -185,6 +185,11 @@ class MitmProxy:
         self.captured[d].append((seq, packet))
         if len(self.captured[d]) > 20000:
             self.captured[d].pop(0)
+        if self.hijacked and d == "c2s":        # CUT: stop the real sender reaching the receiver
+            st["dropped"] += 1
+            self.emit("attack", dir=d, atk="CUT",
+                      text=f"[{DIR_LABEL[d]}] blocked packet seq {seq} (sender is CUT off)")
+            return
         with self.locks[d]:
             drop = self.drop[d] > 0
             if drop:
@@ -384,6 +389,11 @@ class MitmProxy:
         self.hijacked = True
         self.emit("attack", dir="c2s", atk="CUT",
                   text="CUT the Sender->Receiver link: the real sender's audio no longer reaches the receiver")
+
+    def restore_connection(self):
+        self.hijacked = False
+        self.emit("attack", dir="c2s", atk="RESTORE",
+                  text="RESTORED the Sender->Receiver link: the real sender's audio passes again")
 
     def impersonate_sender(self, pcm: bytes | None = None, name: str = "SENDER (spoofed)") -> bool:
         chan = self.chan_out.get("c2s")
