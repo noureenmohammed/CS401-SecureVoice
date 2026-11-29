@@ -1,0 +1,157 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{url}
+\graphicspath{{figures/}}
+
+\begin{document}
+
+\title{SecureVoiceAES: Full-Duplex Voice Messaging Secured by a Single Algorithm, AES-256-GCM}
+
+\author{\IEEEauthorblockN{1\textsuperscript{st} Noureen Mohammed}
+\IEEEauthorblockA{\textit{Faculty of Computer Science} \\
+\textit{October University for Modern Sciences and Arts (MSA)}\\
+ID 246173, Giza, Egypt \\
+noureen.mohammed@msa.edu.eg}
+\and
+\IEEEauthorblockN{2\textsuperscript{nd} Ahmed Salah}
+\IEEEauthorblockA{\textit{Faculty of Computer Science} \\
+\textit{October University for Modern Sciences and Arts (MSA)}\\
+ID 247841, Giza, Egypt \\
+ahmed.salah@msa.edu.eg}
+}
+
+\maketitle
+
+\begin{abstract}
+This paper presents SecureVoiceAES, a Python system that records one-minute voice messages and protects them over the network using a single cryptographic algorithm: AES-256 in Galois/Counter Mode (GCM). AES-256-GCM provides, from one primitive, confidentiality, integrity and authenticity; combined with a per-packet sequence number used as the GCM nonce it also resists replay, so no second cipher, no RSA and no separate HMAC are required. The session key is derived from a pre-shared passphrase with PBKDF2, and the two communicating laptops mutually prove knowledge of the passphrase with an AES-GCM confirmation, which also detects a man-in-the-middle that lacks the passphrase. We describe the design, a graphical interface for the sender, receiver and attacker, 23 automated tests that all pass, and measurements: a sixty second message is encrypted in about 2.5~ms and the ciphertext entropy is 7.9994 bits per byte. A relaying attacker cannot read the stream, and all tampering, replay and injection attempts are rejected by the GCM tag.
+\end{abstract}
+
+\begin{IEEEkeywords}
+AES-256, GCM, authenticated encryption, voice security, man-in-the-middle, PBKDF2
+\end{IEEEkeywords}
+
+\section{Introduction}
+Voice messages that cross a shared local network can be read or altered by an adversary positioned between the two endpoints (a man-in-the-middle, MITM). The CS401 project asks for a working, tested system with a graphical interface and a cryptanalysis of passive and active attacks on a network of three laptops (source, MITM, destination) with one-minute voice messages.
+
+Where a companion project combines three algorithms in sequence, this project takes the opposite, minimalist approach: it uses \emph{one} modern algorithm, AES-256, in an authenticated mode (GCM), and shows that a single well-chosen primitive already delivers confidentiality, integrity, authenticity and replay resistance. The contributions are:
+\begin{itemize}
+\item a voice-messaging protocol whose only cipher is AES-256-GCM, with the packet sequence number doubling as the GCM nonce;
+\item passphrase-based key establishment (PBKDF2) with an AES-GCM mutual confirmation that needs no public-key cryptography and detects a key-less MITM;
+\item a full-duplex TCP application with separate sender, receiver and attacker interfaces, and a suite of 23 tests covering the algorithm, the network and the attacks.
+\end{itemize}
+
+\section{Why AES-256-GCM Alone}
+AES is the NIST block-cipher standard \cite{fips197}; with a 256-bit key its exhaustive key search is infeasible (Section~V). GCM \cite{gcm} turns AES into an \emph{authenticated encryption with associated data} (AEAD) scheme: it encrypts with AES in counter mode and produces a 128-bit authentication tag over the ciphertext. A single GCM operation therefore gives confidentiality and integrity together, which is exactly the encrypt-then-authenticate guarantee that otherwise needs a separate MAC \cite{bellare}. Because GCM requires a unique nonce per key \cite{gcm}, we use the strictly increasing 64-bit packet sequence number as the nonce; this simultaneously guarantees nonce uniqueness and lets the receiver reject replays. The only non-AES primitive is PBKDF2 \cite{rfc8018}, used once to stretch the human passphrase into a key; it protects no message and is standard for password-based key derivation.
+
+\section{System Design}
+\subsection{Architecture}
+Fig.~\ref{fig:arch} shows the data path. Laptop~A records 16-kHz, 16-bit mono audio, splits it into 4096-byte chunks, and for each chunk sends a frame $\mathit{seq}\,\|\,\mathrm{AES\text{-}GCM}(\mathit{key},\mathit{seq},\mathit{chunk})$ over TCP port 12357. Laptop~B verifies the tag, decrypts, and reassembles the WAV file. After the handshake both ends are symmetric (a receive thread plus a locked sender), so voice flows both ways at once with an independent key per direction.
+
+\begin{figure*}[t]
+\centerline{\includegraphics[width=0.92\textwidth]{fig_architecture.png}}
+\caption{SecureVoiceAES architecture: a single AES-256-GCM channel per direction.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Cryptographic Construction}
+Let $K$ be a 256-bit key and $s$ a 64-bit sequence number. The 96-bit GCM nonce is $N = 0^{32}\,\|\,s$. For plaintext $P$,
+\begin{equation}
+(C, T) = \mathrm{AES\text{-}GCM\text{-}Enc}_K(N, P), \qquad \text{packet} = s \,\|\, C \,\|\, T, \label{eq:gcm}
+\end{equation}
+where $T$ is the 128-bit tag. The receiver recomputes the tag; decryption is returned only if $T$ verifies and $s>s_{\text{last}}$, otherwise the packet is rejected.
+
+\subsection{Key Establishment}
+Both sides send a 16-byte random nonce in a HELLO. The master key is
+\begin{equation}
+M = \mathrm{PBKDF2}(\text{passphrase},\ N_c \,\|\, N_s,\ 200\,000,\ \mathrm{SHA\text{-}256}), \label{eq:kdf}
+\end{equation}
+and the two per-direction keys are separated with AES itself: $K_d = \mathrm{AES\text{-}ECB}_M(\ell_{d,0}) \,\|\, \mathrm{AES\text{-}ECB}_M(\ell_{d,1})$ for labels $\ell$. Each side then sends a CONFIRM = AES-GCM sealing of a fixed token; if the peer's tag verifies, both have proven knowledge of the passphrase. A wrong passphrase (or a MITM without it) fails the tag and the handshake aborts.
+
+\section{Implementation and Testing}
+SecureVoiceAES is written in Python~3 with \texttt{socket}/\texttt{threading}, PyCryptodome (AES-GCM, PBKDF2), \texttt{sounddevice} and Tkinter. The same window serves the sender and receiver (Fig.~\ref{fig:gui}); a third window is the attacker. Testing (Fig.~\ref{fig:tests}) comprises 10 unit cases (AES-GCM round trip, tamper and wrong-key detection, key-size enforcement, passphrase derivation, entropy, replay), 6 integration cases over real sockets (handshake, a bit-exact 60-s message, full duplex, text, a wrong passphrase aborting, five messages with no rejection), and 7 MITM cases (Section~V). All 23 pass in about 6~s.
+
+\begin{figure}[t]
+\centerline{\includegraphics[width=\columnwidth]{gui_sender.png}}
+\caption{Sender interface after sending a 60-s message and receiving a reply (full duplex).}
+\label{fig:gui}
+\end{figure}
+
+\begin{figure}[t]
+\centerline{\includegraphics[width=0.75\columnwidth]{fig_tests.png}}
+\caption{Automated test results (pytest): 23/23 passed.}
+\label{fig:tests}
+\end{figure}
+
+\section{Cryptanalysis and MITM Evaluation}
+The attacker (third laptop) relays traffic between sender and receiver (Fig.~\ref{fig:mitm}).
+
+\subsection{Passive}
+The captured ciphertext of a 60-s message has entropy 7.9994 bits/byte and a flat byte histogram (Fig.~\ref{fig:hist}): nothing is learned by inspection. The only key-recovery option is brute force, and AES-256 is hopeless: at the measured AES rate, an average search takes on the order of $10^{63}$ years (Fig.~\ref{fig:keys}).
+
+\subsection{Active}
+In a live run the attacker tampered with three packets, replayed one and injected one. The receiver rejected all five: the tampered and injected packets failed the AES-GCM tag, and the replayed packet was rejected because its sequence number had already been seen; dropped packets appear only as a reported gap. Finally, an attacker that does not know the passphrase cannot complete the AES-GCM confirmation, so it cannot mount a transparent key-substitution MITM; only an \emph{insider} who already has the passphrase can read the call, which is the expected limitation of a shared-secret system. An insider can go further: it can \emph{cut} the real sender from the receiver and \emph{impersonate} it, re-sending the sender's own captured audio to the receiver sealed with the shared key, so the receiver hears a message in the sender's voice and accepts it --- the ``cut the connection and simulate the sender's voice'' scenario. To reach the path in the first place the attacker uses \emph{ARP spoofing} (\texttt{arp\_spoof.py}, built on Scapy), which poisons the ARP caches of both laptops so their traffic passes through the attacker. Table~\ref{tab:def} maps each attack to the AES-GCM property that stops it.
+
+\begin{figure}[t]
+\centerline{\includegraphics[width=\columnwidth]{gui_mitm.png}}
+\caption{Attacker interface: entropy near 8, AES-256 brute force infeasible, and tamper/replay/inject all rejected.}
+\label{fig:mitm}
+\end{figure}
+
+\begin{figure}[t]
+\centerline{\includegraphics[width=\columnwidth]{fig_histograms.png}}
+\caption{Byte distribution of a 60-s message before and after AES-256-GCM.}
+\label{fig:hist}
+\end{figure}
+
+\begin{figure}[t]
+\centerline{\includegraphics[width=0.85\columnwidth]{fig_keyspace.png}}
+\caption{Brute-force cost of AES key sizes; AES-256 is used here.}
+\label{fig:keys}
+\end{figure}
+
+\begin{table}[t]
+\caption{Attacks and the AES-GCM Property That Stops Them}
+\label{tab:def}
+\centering
+\begin{tabular}{@{}p{2.3cm}p{3.2cm}l@{}}
+\toprule
+Attack & Countermeasure & Test \\
+\midrule
+Eavesdropping & AES-256 confidentiality & MT-02 \\
+Brute force & 256-bit key space & Fig.~\ref{fig:keys} \\
+Modification & GCM 128-bit tag & UT-02, MT-03 \\
+Forgery / injection & GCM tag (no key) & MT-03 \\
+Replay & sequence = nonce & UT-09, MT-05 \\
+Drop & detected as a gap & MT-04 \\
+Key-less MITM & AES-GCM confirmation & MT-07 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Performance}
+A 60-s message (1.92~MB) is encrypted in about 2.5~ms; sealing a 4096-byte chunk takes a few microseconds, so AES-GCM adds negligible delay to a call. The only noticeable cost is the one-time PBKDF2 handshake (hundreds of milliseconds by design, to slow passphrase guessing). The per-packet overhead is 24 bytes (8-byte sequence + 16-byte tag), about 0.6\,\% of a chunk.
+
+\section{Conclusion}
+A single algorithm, AES-256-GCM, is enough to protect one-minute voice messages in both directions with confidentiality, integrity, authenticity and replay resistance, at a few milliseconds per minute of audio. The design shows that choosing an authenticated mode removes the need for a separate MAC or a second cipher. Future work: ephemeral key agreement for forward secrecy, AES-GCM-SIV for nonce-misuse resistance, and UDP streaming with a jitter buffer.
+
+\section*{Acknowledgment}
+The authors thank the CS401 instructor and teaching assistants at MSA University.
+
+\begin{thebibliography}{00}
+\bibitem{fips197} NIST, ``Advanced Encryption Standard (AES),'' FIPS PUB 197, 2001.
+\bibitem{gcm} M. Dworkin, ``Recommendation for block cipher modes of operation: Galois/Counter Mode (GCM) and GMAC,'' NIST SP 800-38D, 2007.
+\bibitem{bellare} M. Bellare and C. Namprempre, ``Authenticated encryption: Relations among notions and analysis of the generic composition paradigm,'' in \textit{Proc. ASIACRYPT}, 2000, pp. 531--545.
+\bibitem{rfc8018} K. Moriarty, B. Kaliski, and A. Rusch, ``PKCS \#5: Password-based cryptography specification version 2.1,'' RFC 8018, 2017.
+\bibitem{stallings} W. Stallings, \textit{Cryptography and Network Security: Principles and Practice}, 8th ed. Pearson, 2020.
+\bibitem{forouzan} B. A. Forouzan, \textit{Cryptography and Network Security}. McGraw-Hill, 2008.
+\bibitem{mcgrew} D. McGrew and J. Viega, ``The security and performance of the Galois/Counter Mode (GCM) of operation,'' in \textit{Proc. INDOCRYPT}, 2004, pp. 343--355.
+\bibitem{rfc3711} M. Baugher et al., ``The secure real-time transport protocol (SRTP),'' RFC 3711, 2004.
+\end{thebibliography}
+
+\end{document}

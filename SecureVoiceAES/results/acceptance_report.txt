@@ -1,0 +1,27 @@
+==========================================================================
+ SecureVoiceAES - USER ACCEPTANCE TEST  (Sender -> MITM -> Receiver)
+ Single algorithm: AES-256-GCM   |   2026-11-29 11:25:35
+==========================================================================
+
+UAT-1  One-minute encrypted voice, both directions
+  [PASS] Secure AES-256-GCM session via the MITM relay  -- AES-256-GCM
+  [PASS] A->B: 60 s voice delivered, integrity OK  -- 60.0s, 469 pkts
+  [PASS] B->A: 60 s voice delivered (full duplex)
+  [PASS] MITM capture is random and unreadable  -- entropy 7.9999
+
+UAT-2  Passive cryptanalysis (MITM)
+  [PASS] AES-256 brute force is infeasible (ciphertext leaks nothing)  -- ~9.2e+63 years
+
+UAT-3  Active attacks (MITM) - all must be rejected
+  [PASS] Tampered packets rejected by the GCM tag  -- 3 rejected
+  [PASS] Replayed packet rejected (sequence already seen)
+  [PASS] Injected forged packet rejected (GCM tag mismatch)
+
+UAT-4  Passphrase secrecy
+  [PASS] Key-less MITM (wrong passphrase) is DEFEATED
+  [PASS] INSIDER with the passphrase can read (why it must stay secret)
+
+==========================================================================
+ RESULT: 10/10 acceptance checks PASSED
+ OVERALL: ACCEPTED - system meets the requirements
+==========================================================================

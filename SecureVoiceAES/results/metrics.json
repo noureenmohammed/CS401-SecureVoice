@@ -1,0 +1,42 @@
+{
+  "entropy": {
+    "plaintext": 6.1312,
+    "ciphertext": 7.9999
+  },
+  "overhead_bytes_per_packet": 24,
+  "timing": {
+    "handshake_pbkdf2_ms": 105.4,
+    "seal_per_4k_chunk_us": 55.3,
+    "open_per_4k_chunk_us": 111.4,
+    "encrypt_60s_ms": 2.4
+  },
+  "encrypt_ms_by_length": {
+    "5": 0.17,
+    "10": 0.26,
+    "20": 0.43,
+    "30": 1.13,
+    "45": 1.93,
+    "60": 2.5
+  },
+  "decrypted_identical": true,
+  "keyspace": {
+    "AES-128": 1.2150492417639142e+25,
+    "AES-192": 2.241370239977377e+44,
+    "AES-256 (this project)": 4.134598319129163e+63
+  },
+  "aes_keys_per_sec": 443722.6555897662,
+  "tests": {
+    "Unit": [
+      10,
+      0
+    ],
+    "Integration": [
+      6,
+      0
+    ],
+    "MITM": [
+      7,
+      0
+    ]
+  }
+}

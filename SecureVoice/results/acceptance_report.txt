@@ -1,0 +1,26 @@
+==========================================================================
+ SecureVoice - USER ACCEPTANCE TEST  (Sender -> MITM -> Receiver)
+ 2026-11-29 11:25:06
+==========================================================================
+
+UAT-1  One-minute encrypted voice in both directions (3 layers)
+  [PASS] Secure session established via MITM relay  -- Affine -> DES -> AES-256 + HMAC-SHA256
+  [PASS] A->B: 60 s voice delivered, integrity OK  -- 60.0s, 469 pkts
+  [PASS] B->A: 60 s voice delivered, integrity OK (full duplex)  -- 60.0s
+  [PASS] MITM captured the ciphertext but it is random (unreadable)  -- entropy 7.9999 bits/byte
+
+UAT-2  Passive cryptanalysis (MITM)
+  [PASS] Affine attack FAILS against Affine+DES+AES (confidentiality holds)
+  [PASS] Affine-only is broken: key recovered by brute/statistical/known-plaintext  -- [Brute force (ciphertext-only)] SUCCESS: key a=27, b=126
+  [PASS] Recovered key lets the MITM reconstruct the live voice
+
+UAT-3  Active attacks (MITM) - all must be rejected
+  [PASS] Tampered packets rejected by HMAC  -- 3 rejected
+  [PASS] Replayed packet rejected (sequence number already seen)
+  [PASS] Injected forged packet rejected (HMAC mismatch)
+  [PASS] RSA key substitution DETECTED when fingerprints are pinned
+
+==========================================================================
+ RESULT: 11/11 acceptance checks PASSED
+ OVERALL: ACCEPTED - system meets the requirements
+==========================================================================

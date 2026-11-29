@@ -1,0 +1,315 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{url}
+\graphicspath{{figures/}}
+
+\begin{document}
+
+\title{SecureVoice: Full-Duplex Voice Messaging Protected by Three Sequential Cipher Layers with RSA Key Exchange}
+
+% TODO: replace the email placeholders with the real MSA addresses
+\author{\IEEEauthorblockN{1\textsuperscript{st} Noureen Mohammed}
+\IEEEauthorblockA{\textit{Faculty of Computer Science} \\
+\textit{October University for Modern Sciences and Arts (MSA)}\\
+ID 246173, Giza, Egypt \\
+noureen.mohammed@msa.edu.eg}
+\and
+\IEEEauthorblockN{2\textsuperscript{nd} Ahmed Salah}
+\IEEEauthorblockA{\textit{Faculty of Computer Science} \\
+\textit{October University for Modern Sciences and Arts (MSA)}\\
+ID 247841, Giza, Egypt \\
+ahmed.salah@msa.edu.eg}
+}
+
+\maketitle
+
+\begin{abstract}
+Voice messages exchanged over shared campus or public networks can be read or altered by anyone positioned on the path between the two end points. This paper presents SecureVoice, a Python system that records voice messages of about one minute, protects them with three cryptographic algorithms applied in sequential layers, namely an affine cipher over the integers modulo 256, DES in cipher block chaining mode and AES-256 in cipher block chaining mode, and delivers them over TCP in both directions at the same time. The layer keys are derived from a master secret transported with RSA-2048 OAEP, the handshake transcript is authenticated with RSA-PSS signatures, and every packet carries an HMAC-SHA256 tag bound to a sequence number. We report the design, a graphical user interface for the sender, receiver and man-in-the-middle laptops, 37 automated tests that all pass (20 unit, 9 integration and 8 man-in-the-middle), and measurements showing that a sixty second message is encrypted in about ninety milliseconds while the ciphertext reaches an entropy of 7.9999 bits per byte. A relaying attacker that captures the traffic recovers the affine key in seconds when it is used alone but fails completely behind DES and AES, and all tampering, replay and injection attempts are detected.
+\end{abstract}
+
+\begin{IEEEkeywords}
+cascade encryption, affine cipher, DES, AES, RSA, HMAC, voice security, man-in-the-middle
+\end{IEEEkeywords}
+
+\section{Introduction}
+Real-time and near-real-time voice communication is now a routine part of study and work, yet the underlying network is rarely trusted. On a shared local area network an adversary that sits between the source and the destination, the classical man-in-the-middle (MITM), can observe every packet (passive attack) or modify, delete and insert packets (active attack) \cite{stallings,forouzan}.
+
+The CS401 course project asks for a combination of three cryptography algorithms in sequential layers, a working software implementation with a graphical user interface, unit, integration and user-acceptance tests on a network of three laptops (source, MITM and destination) with voice messages of about one minute, and an analysis of passive and active attacks. SecureVoice answers these requirements with the following contributions:
+\begin{itemize}
+\item a cascade of one traditional cipher (affine) and two modern block ciphers (DES and AES-256), each with its own key, applied in sequence to the audio stream;
+\item an authenticated key-establishment protocol based on RSA-OAEP key transport, RSA-PSS signed transcripts and HKDF key derivation, with optional fingerprint pinning;
+\item per-packet integrity and freshness through HMAC-SHA256 and monotonically increasing sequence numbers;
+\item a full-duplex TCP application with separate sender and receiver interfaces, and an automated test suite of 29 test cases.
+\end{itemize}
+
+\section{Related Work}
+Shannon formalised the notions of confusion and diffusion and showed that statistical structure in the plaintext must be hidden by the cipher \cite{shannon}. Substitution ciphers such as the affine cipher preserve that structure and are therefore vulnerable to frequency analysis \cite{forouzan}. DES \cite{fips46} was the first public block cipher standard; its 56-bit key was shown to be breakable by exhaustive search with dedicated hardware \cite{eff}. AES \cite{fips197} replaced it and supports 128-, 192- and 256-bit keys.
+
+Combining ciphers in a cascade was analysed by Maurer and Massey, who proved that a cascade is at least as strong as its first cipher under their model and argued that it is a sensible defence against the failure of any single algorithm \cite{maurer}. Merkle and Hellman showed that double encryption with the same cipher gains much less than double the key length because of the meet-in-the-middle attack \cite{merkle}; we therefore do not claim that the key lengths of our layers simply add up.
+
+Public-key cryptography \cite{diffie,rsa} solves the key distribution problem. RSA with OAEP padding and PSS signatures is standardised in PKCS~\#1 v2.2 \cite{rfc8017}. Message authentication with HMAC is defined in \cite{rfc2104}, and Bellare and Namprempre showed that the encrypt-then-MAC composition used here gives authenticated encryption \cite{bellare}. HKDF \cite{rfc5869} expands one secret into several independent keys. For deployed voice systems, SRTP \cite{rfc3711} applies AES encryption with HMAC authentication and replay protection per packet, which motivated our packet format.
+
+\section{System Model and Design}
+\subsection{Architecture}
+Fig.~\ref{fig:arch} shows the data path. Laptop~A (sender) records 16-kHz, 16-bit mono audio from the microphone or loads a WAV file. The audio is split into 4096-byte chunks (128 ms each); each chunk is wrapped in an inner message, passed through the three cipher layers, authenticated and sent as a length-prefixed frame over TCP port 12347. Laptop~B (receiver) listens on 0.0.0.0:12347, verifies and decrypts each frame in reverse order, and reassembles the WAV file. After the handshake both programs are symmetric: a dedicated receive thread runs concurrently with the sending thread, so voice flows in both directions at the same time (full duplex) with independent keys and sequence counters per direction.
+
+\begin{figure*}[t]
+\centerline{\includegraphics[width=0.9\textwidth]{fig_architecture.png}}
+\caption{SecureVoice architecture: three sequential cipher layers, HMAC and RSA-based key exchange between the sender and the receiver.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Mathematical Model of the Three Layers}
+Let $P$ be a plaintext byte string and $p_i$ its $i$-th byte.
+
+\textbf{Layer 1, affine cipher over $\mathbb{Z}_{256}$.}
+\begin{equation}
+c_i = (a\,p_i + b) \bmod 256, \qquad p_i = a^{-1}(c_i - b) \bmod 256, \label{eq:affine}
+\end{equation}
+where $\gcd(a,256)=1$, i.e. $a$ is odd. There are $128 \times 256 = 32\,768$ keys ($\approx 15$ bits).
+
+\textbf{Layer 2, DES-CBC.} With a random 64-bit initialisation vector $IV_D$ and PKCS\#7 padding,
+\begin{equation}
+C^{D}_j = E_{K_D}\!\left(L1_j \oplus C^{D}_{j-1}\right), \qquad C^{D}_0 = IV_D. \label{eq:des}
+\end{equation}
+
+\textbf{Layer 3, AES-256-CBC.} With a random 128-bit $IV_A$,
+\begin{equation}
+C^{A}_j = E_{K_A}\!\left(C^{D}_j \oplus C^{A}_{j-1}\right), \qquad C^{A}_0 = IV_A. \label{eq:aes}
+\end{equation}
+
+\textbf{Integrity and freshness.} With 64-bit sequence number $s$,
+\begin{equation}
+T = \mathrm{HMAC\text{-}SHA256}\!\left(K_M,\ \texttt{"SV1"} \,\|\, s \,\|\, C^{A}\right), \label{eq:hmac}
+\end{equation}
+and the packet is $s \,\|\, C^{A} \,\|\, T$. The receiver accepts a packet only if $T$ verifies in constant time and $s$ is greater than the last accepted value.
+
+\subsection{Key Establishment}
+Each node owns a long-term RSA-2048 identity whose SHA-256 fingerprint is shown in the interface.
+\begin{enumerate}
+\item Both nodes exchange HELLO messages containing their public key, a random nonce and (from the sender) the chosen layer configuration.
+\item The sender draws a 32-byte master secret $M$, sends $\mathrm{RSA\text{-}OAEP}_{pk_B}(M)$ and an RSA-PSS signature over the hash of the full transcript.
+\item The receiver verifies the signature, decrypts $M$ and returns its own signature over the transcript.
+\item Both derive, for each direction $d\in\{\text{c2s},\text{s2c}\}$, the 74 bytes $(a,b,K_D,K_A,K_M)=\mathrm{HKDF}(M, d)$.
+\end{enumerate}
+If a fingerprint is pinned and the received public key does not match it, the handshake is aborted. Signing the transcript, which includes the layer configuration, prevents an attacker from silently removing layers (downgrade).
+
+\section{Implementation}
+SecureVoice is written in Python~3 using \texttt{socket} and \texttt{threading} for networking, PyCryptodome for DES, AES, RSA and HKDF, the standard \texttt{hmac} module, \texttt{sounddevice} for audio capture and playback, and Tkinter for the interface. Table~\ref{tab:modules} lists the modules. The same interface (Fig.~\ref{fig:gui}) is used by the sender and the receiver; it shows the own fingerprint, a field to pin the peer fingerprint, the active layers, buttons to record (up to 60 s), load, preview and send a voice message, the list of received messages with their integrity status, and a colour-coded security log.
+
+\begin{table}[t]
+\caption{Software Modules}
+\label{tab:modules}
+\centering
+\begin{tabular}{@{}ll@{}}
+\toprule
+Module & Responsibility \\
+\midrule
+\texttt{crypto\_layers.py} & Affine, DES, AES layers, HMAC, HKDF, RSA \\
+\texttt{protocol.py} & Framing, handshake, voice messages \\
+\texttt{peer.py} & Full-duplex TCP peer (client/server) \\
+\texttt{audio.py} & Microphone recording and playback \\
+\texttt{gui\_peer.py} & Tkinter interface for both roles \\
+\texttt{sender\_app.py} & Entry point on Laptop A \\
+\texttt{receiver\_app.py} & Entry point on Laptop B \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centerline{\includegraphics[width=\columnwidth]{gui_sender.png}}
+\caption{Sender interface after a 60-s message was sent and a 20-s reply was received (full duplex).}
+\label{fig:gui}
+\end{figure}
+
+\section{Testing}
+\subsection{Unit Tests}
+Fourteen unit case studies (20 parameterised test cases) check each building block in isolation (Table~\ref{tab:unit}).
+
+\begin{table}[t]
+\caption{Unit Test Case Studies}
+\label{tab:unit}
+\centering
+\begin{tabular}{@{}lll@{}}
+\toprule
+ID & Case & Result \\
+\midrule
+UT-01 & Affine round trip on all 256 bytes & Pass \\
+UT-02 & Affine is a permutation; even $a$ rejected & Pass \\
+UT-03 & DES round trip, fresh IV per message & Pass \\
+UT-04 & DES with wrong key does not recover data & Pass \\
+UT-05 & AES round trip, 128/192/256-bit keys & Pass \\
+UT-06 & AES rejects malformed ciphertext & Pass \\
+UT-07 & Pipeline round trip, 5 layer configs & Pass \\
+UT-08 & Entropy $<7.5$ before, $>7.99$ after & Pass \\
+UT-09 & One flipped bit detected by HMAC & Pass \\
+UT-10 & Duplicate sequence number rejected & Pass \\
+UT-11 & Direction keys independent, $a$ odd & Pass \\
+UT-12 & RSA-OAEP transport, PSS signatures & Pass \\
+UT-13 & Out-of-order reassembly, SHA-256 check & Pass \\
+UT-14 & WAV conversion to 16 kHz mono & Pass \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Integration Tests}
+Seven integration scenarios (nine test cases) start a real receiver and sender on TCP sockets: pinned handshake (IT-01); a 60-s voice message delivered bit-exactly (IT-02); two 30-s messages sent simultaneously in opposite directions (IT-03); text in both directions (IT-04); a wrong pinned fingerprint aborting the handshake (IT-05); three negotiated layer configurations (IT-06); and five consecutive messages without any rejection (IT-07).
+
+\subsection{Man-in-the-Middle Tests}
+Eight further tests (MT-01 .. MT-07) start the full chain Sender~$\rightarrow$~MITM~$\rightarrow$~Receiver on local sockets and exercise the attacker: a transparent relay delivering an intact message while still capturing the ciphertext (MT-01); captured three-layer ciphertext measured as random with the affine attack failing (MT-02); the affine key recovered and live voice stolen when affine is used alone (MT-03); tampering rejected by HMAC (MT-04); dropped packets producing a sequence gap (MT-05); a replayed packet rejected (MT-06); and RSA key substitution, which is defeated by fingerprint pinning (MT-07a) but succeeds and reads all plaintext when the victims do not pin (MT-07b). All 37 test cases pass in about 12~s (Fig.~\ref{fig:tests}).
+
+\begin{figure}[t]
+\centerline{\includegraphics[width=0.75\columnwidth]{fig_tests.png}}
+\caption{Automated test results (pytest).}
+\label{fig:tests}
+\end{figure}
+
+\subsection{Errors Found During Testing}
+Testing exposed two defects that were fixed. First, closing a session while the receive thread was also closing the socket raised an exception; the socket reference is now swapped atomically before closing. Second, the interface updated its progress bar from the network thread, which Tkinter does not allow, so no message was sent; progress is now passed through the event queue that the interface already polls.
+
+\subsection{User Acceptance Test}
+The acceptance test uses three laptops on one network: Laptop~A runs \texttt{sender\_app.py}, Laptop~B runs \texttt{receiver\_app.py}, and the third laptop acts as the MITM between them. Each direction is tested with a recorded voice message of about one minute. \textit{[Team: insert the IP addresses, photos and observed results of your live test here.]}
+
+\section{Results}
+\subsection{Statistical Properties of the Ciphertext}
+Fig.~\ref{fig:hist} shows the byte histogram of a 60-s message after each layer. Raw PCM has a strongly peaked distribution (6.131 bits/byte) because quiet samples have high bytes near 0x00 and 0xFF. The affine layer is a byte permutation, so it only moves the peaks and leaves the entropy unchanged, which is exactly why it is vulnerable to frequency analysis on its own. After DES the distribution is flat (7.9999 bits/byte), and AES keeps it flat (Fig.~\ref{fig:entropy}). Fig.~\ref{fig:wave} shows that the ciphertext interpreted as audio is pure noise, while the decrypted audio is identical to the original.
+
+\begin{figure*}[t]
+\centerline{\includegraphics[width=0.95\textwidth]{fig_histograms.png}}
+\caption{Byte-value distribution of a 60-s voice message after each layer, with Shannon entropy $H$.}
+\label{fig:hist}
+\end{figure*}
+
+\begin{figure}[t]
+\centerline{\includegraphics[width=0.8\columnwidth]{fig_entropy.png}}
+\caption{Entropy after each layer.}
+\label{fig:entropy}
+\end{figure}
+
+\begin{figure}[t]
+\centerline{\includegraphics[width=\columnwidth]{fig_waveforms.png}}
+\caption{Original voice, ciphertext read as audio, and decrypted audio (0.5-s excerpt).}
+\label{fig:wave}
+\end{figure}
+
+\subsection{Performance}
+Table~\ref{tab:timing} and Fig.~\ref{fig:timing} give the median time to process a 60-s message (1.92~MB) on a laptop. The full pipeline, including HMAC, needs about 93~ms, i.e. 0.16\,\% of the audio duration, so encryption is far from being a bottleneck. DES dominates the cost because it is a software implementation of a 64-bit block cipher, whereas AES benefits from hardware instructions. Encryption time grows linearly with message length (Fig.~\ref{fig:scaling}). For each 4096-byte audio chunk, the two IVs and padding add 48 bytes and the sequence number and HMAC tag add 40 bytes, a bandwidth overhead of about 2\,\%.
+
+\begin{table}[t]
+\caption{Processing Time for a 60-s Message (ms)}
+\label{tab:timing}
+\centering
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Layer & Encrypt & Decrypt \\
+\midrule
+L1 Affine & 1.5 & 1.5 \\
+L2 DES-CBC & 82.2 & 81.6 \\
+L3 AES-256-CBC & 4.2 & 4.0 \\
+Full pipeline + HMAC & 93.0 & 91.6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centerline{\includegraphics[width=\columnwidth]{fig_timing.png}}
+\caption{Encryption and decryption time per layer for 60 s of audio.}
+\label{fig:timing}
+\end{figure}
+
+\begin{figure}[t]
+\centerline{\includegraphics[width=0.8\columnwidth]{fig_scaling.png}}
+\caption{Encryption time versus message length.}
+\label{fig:scaling}
+\end{figure}
+
+\subsection{Key Space}
+Fig.~\ref{fig:keys} compares the key lengths. The affine layer alone (15 bits) is trivially searchable and DES (56 bits) is within reach of dedicated hardware \cite{eff}; AES-256 is far beyond any exhaustive search. Because of meet-in-the-middle attacks \cite{merkle} the combined 327 bits of key material should not be read as 327 bits of security; the security of the cascade rests on AES-256, while the other layers add defence in depth and illustrate the course material.
+
+\begin{figure}[t]
+\centerline{\includegraphics[width=0.9\columnwidth]{fig_keyspace.png}}
+\caption{Key length of each component.}
+\label{fig:keys}
+\end{figure}
+
+\section{Cryptanalysis and MITM Evaluation}
+\subsection{Threat Model and Setup}
+The adversary controls the third laptop placed between sender and receiver. The sender is pointed at the MITM's IP, so the MITM accepts the sender's TCP connection and opens a second connection to the real receiver, relaying every frame (Fig.~\ref{fig:mitm}). In a \emph{passive} attack it records every frame and applies ciphertext-only, known-plaintext and brute-force analysis \cite{forouzan}. In an \emph{active} attack it may modify, drop, replay or inject frames, or substitute the RSA public keys during the handshake.
+
+\begin{figure}[t]
+\centerline{\includegraphics[width=\columnwidth]{gui_mitm.png}}
+\caption{Attacker interface during a live three-node run: the affine key is recovered by brute force, statistical and known-plaintext attacks, voice is reconstructed, and tamper/replay/inject attempts are logged.}
+\label{fig:mitm}
+\end{figure}
+
+\subsection{Passive Results}
+When only the affine layer is enabled, the captured ciphertext keeps the statistics of speech (entropy 6.58 bits/byte) and the attacker recovers the key $(a,b)$ in a few seconds by exhaustive search over the 32\,768 keys, confirmed independently by the statistical attack on the two most frequent bytes and by a known-plaintext attack on the voice-message header; the attacker then reconstructs the spoken audio into a WAV file. With the three layers enabled the same captured stream has entropy 7.9913 bits/byte, is statistically flat, and every affine attack fails (Fig.~\ref{fig:crypt}). This is the core result: the traditional cipher alone is broken in seconds, while the cascade hides the audio completely.
+
+\begin{figure}[t]
+\centerline{\includegraphics[width=\columnwidth]{fig_cryptanalysis.png}}
+\caption{Passive attack on the affine layer: statistical leakage (left) and brute-force outcome (right), alone versus behind DES and AES.}
+\label{fig:crypt}
+\end{figure}
+
+\subsection{Active Results}
+In a live run the attacker tampered with three packets, replayed one captured packet and injected one forged packet in the sender-to-receiver direction. The receiver rejected all five: the three tampered packets and the forged packet failed the HMAC check, and the replayed packet was rejected because its sequence number had already been seen; dropped packets appear at the receiver only as a reported sequence gap. RSA key substitution is detected at once when the victim pins the peer fingerprint (the signed transcript and the fingerprint both mismatch); only when neither side pins does the attacker terminate both handshakes with its own key and read the plaintext, which is the standard limitation of unauthenticated key exchange.
+
+\subsection{Defences and Evidence}
+Table~\ref{tab:defence} maps each attack class to the mechanism that counters it and the test that verifies the mechanism; the MT tests reproduce each row on the full three-node chain.
+
+\begin{table}[t]
+\caption{Attacks, Countermeasures and Verifying Tests}
+\label{tab:defence}
+\centering
+\begin{tabular}{@{}p{2.2cm}p{3.3cm}l@{}}
+\toprule
+Attack & Countermeasure & Test \\
+\midrule
+Eavesdropping & 3 layers, entropy 7.9999 & UT-08, MT-02 \\
+Frequency analysis & DES/AES hide statistics & MT-02, MT-03 \\
+Brute force & AES-256 key space & Fig.~\ref{fig:keys} \\
+Modification & HMAC-SHA256 & UT-09, MT-04 \\
+Replay & Sequence numbers & UT-10, MT-06 \\
+Reflection & Per-direction keys & UT-11 \\
+Key substitution & Fingerprint pinning, signed transcript & MT-07 \\
+Layer downgrade & Signed transcript & UT-12 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Network interception and voice impersonation}
+Two further capabilities complete the attacker model. First, the MITM reaches the path between the two laptops by \emph{ARP spoofing}: a helper (\texttt{arp\_spoof.py}, built on Scapy) poisons the ARP caches of the sender and the receiver so that all traffic between them is delivered to the attacker first --- the network-level break-in that precedes the passive and active attacks. Second, once the attacker is an insider (it obtained the session key through the un-pinned key-substitution handshake), it can \emph{cut} the real sender from the receiver and \emph{impersonate} it: because the MITM has already decrypted and stored the sender's audio, it re-sends that audio to the receiver re-sealed with the stolen key, so the receiver hears a message in the sender's own voice and accepts it as genuine. This realises the ``cut the connection during the active attack'' and ``simulate the sender's voice'' requirements. Both depend on the victims not pinning keys; with fingerprint pinning the key is never stolen and the forged voice cannot carry a valid tag.
+
+\textit{[Team: during the live acceptance test on three real laptops, add your own screenshots of the attacker window and of the receiver's alerts next to Fig.~\ref{fig:mitm}.]}
+
+\section{Conclusion and Future Work}
+SecureVoice shows that a cascade of the affine cipher, DES and AES-256, combined with RSA key exchange and HMAC authentication, protects one-minute voice messages in both directions with negligible delay. The measurements also show the educational point of the cascade: the traditional layer alone leaves the statistics of speech visible, while the modern layers remove them. Future work includes replacing CBC with HMAC by an AEAD mode such as AES-GCM, adding forward secrecy with ephemeral Diffie--Hellman, live streaming with UDP and jitter buffering, and group (one-to-many) broadcast with a key per session.
+
+\section*{Acknowledgment}
+The authors thank the CS401 course instructor and teaching assistants at MSA University for the project guidelines and support.
+
+\begin{thebibliography}{00}
+\bibitem{stallings} W. Stallings, \textit{Cryptography and Network Security: Principles and Practice}, 8th ed. Hoboken, NJ, USA: Pearson, 2020.
+\bibitem{forouzan} B. A. Forouzan, \textit{Cryptography and Network Security}. New York, NY, USA: McGraw-Hill, 2008.
+\bibitem{shannon} C. E. Shannon, ``Communication theory of secrecy systems,'' \textit{Bell Syst. Tech. J.}, vol. 28, no. 4, pp. 656--715, 1949.
+\bibitem{fips46} National Institute of Standards and Technology, ``Data Encryption Standard (DES),'' FIPS PUB 46-3, 1999.
+\bibitem{fips197} National Institute of Standards and Technology, ``Advanced Encryption Standard (AES),'' FIPS PUB 197, 2001.
+\bibitem{eff} Electronic Frontier Foundation, \textit{Cracking DES: Secrets of Encryption Research, Wiretap Politics and Chip Design}. Sebastopol, CA, USA: O'Reilly, 1998.
+\bibitem{maurer} U. M. Maurer and J. L. Massey, ``Cascade ciphers: The importance of being first,'' \textit{J. Cryptology}, vol. 6, no. 1, pp. 55--61, 1993.
+\bibitem{merkle} R. C. Merkle and M. E. Hellman, ``On the security of multiple encryption,'' \textit{Commun. ACM}, vol. 24, no. 7, pp. 465--467, 1981.
+\bibitem{diffie} W. Diffie and M. E. Hellman, ``New directions in cryptography,'' \textit{IEEE Trans. Inf. Theory}, vol. 22, no. 6, pp. 644--654, 1976.
+\bibitem{rsa} R. L. Rivest, A. Shamir, and L. Adleman, ``A method for obtaining digital signatures and public-key cryptosystems,'' \textit{Commun. ACM}, vol. 21, no. 2, pp. 120--126, 1978.
+\bibitem{rfc8017} K. Moriarty, B. Kaliski, J. Jonsson, and A. Rusch, ``PKCS \#1: RSA cryptography specifications version 2.2,'' RFC 8017, 2016.
+\bibitem{rfc2104} H. Krawczyk, M. Bellare, and R. Canetti, ``HMAC: Keyed-hashing for message authentication,'' RFC 2104, 1997.
+\bibitem{bellare} M. Bellare and C. Namprempre, ``Authenticated encryption: Relations among notions and analysis of the generic composition paradigm,'' in \textit{Proc. ASIACRYPT 2000}, LNCS 1976, pp. 531--545.
+\bibitem{rfc5869} H. Krawczyk and P. Eronen, ``HMAC-based extract-and-expand key derivation function (HKDF),'' RFC 5869, 2010.
+\bibitem{rfc3711} M. Baugher, D. McGrew, M. Naslund, E. Carrara, and K. Norrman, ``The secure real-time transport protocol (SRTP),'' RFC 3711, 2004.
+\end{thebibliography}
+
+\end{document}
