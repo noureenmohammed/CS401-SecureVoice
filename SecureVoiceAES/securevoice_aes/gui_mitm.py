@@ -69,8 +69,31 @@ class MitmApp:
 
         body = ttk.Frame(self.root, padding=(8, 0, 8, 8))
         body.pack(fill="both", expand=True)
-        left = ttk.Frame(body)
-        left.pack(side="left", fill="y")
+
+        # --- scrollable left column (so every section is reachable on short screens) ---
+        left_container = ttk.Frame(body)
+        left_container.pack(side="left", fill="y")
+        left_canvas = tk.Canvas(left_container, width=420, highlightthickness=0, borderwidth=0)
+        left_scroll = ttk.Scrollbar(left_container, orient="vertical", command=left_canvas.yview)
+        left_canvas.configure(yscrollcommand=left_scroll.set)
+        left_scroll.pack(side="right", fill="y")
+        left_canvas.pack(side="left", fill="y", expand=False)
+        left = ttk.Frame(left_canvas)
+        left_window = left_canvas.create_window((0, 0), window=left, anchor="nw")
+
+        def _on_left_config(_e=None):
+            left_canvas.configure(scrollregion=left_canvas.bbox("all"))
+            w = left.winfo_reqwidth()
+            if w > 1:
+                left_canvas.configure(width=w)
+                left_canvas.itemconfigure(left_window, width=w)
+        left.bind("<Configure>", _on_left_config)
+
+        def _on_wheel(event):
+            left_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        left_canvas.bind("<Enter>", lambda e: left_canvas.bind_all("<MouseWheel>", _on_wheel))
+        left_canvas.bind("<Leave>", lambda e: left_canvas.unbind_all("<MouseWheel>"))
+
         right = ttk.Frame(body)
         right.pack(side="left", fill="both", expand=True, padx=(8, 0))
 
