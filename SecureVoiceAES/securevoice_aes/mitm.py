@@ -56,6 +56,7 @@ class MitmProxy:
         self.socks: dict[str, socket.socket] = {}
         self.locks = {d: threading.Lock() for d in DIRS}
         self.hello = {}
+        self.confirm = {}                                   # d -> captured CONFIRM payload
         self.captured = {d: [] for d in DIRS}
         self.max_seq = {d: 0 for d in DIRS}
         self.tamper = {d: 0 for d in DIRS}
@@ -168,6 +169,8 @@ class MitmProxy:
                 pass
             send_frame(dst, ftype, payload)
         elif ftype in (CONFIRM, ERROR):
+            if ftype == CONFIRM:
+                self.confirm[d] = payload               # keep it for the offline passphrase attack
             self.emit("handshake", dir=d,
                       text=f"{DIR_LABEL[d]} {FRAME_NAMES.get(ftype)} relayed (AES-GCM, nothing to read)")
             send_frame(dst, ftype, payload)
@@ -185,6 +188,10 @@ class MitmProxy:
         self.captured[d].append((seq, packet))
         if len(self.captured[d]) > 20000:
             self.captured[d].pop(0)
+        # relay mode (no key): hand the raw ciphertext to the GUI so the attacker
+        # can "listen" and hear only STATIC - proof that AES leaks nothing.
+        if d == "c2s":
+            self.emit("cipher_audio", data=bytes(packet[8:]))
         if self.hijacked and d == "c2s":        # CUT: stop the real sender reaching the receiver
             st["dropped"] += 1
             self.emit("attack", dir=d, atk="CUT",
@@ -223,6 +230,19 @@ class MitmProxy:
     # ------------------------------------------------------------------
     def captured_body(self, d: str) -> bytes:
         return b"".join(p[8:] for _, p in self.captured[d])
+
+    def handshake_material(self):
+        """Nonces + the client's CONFIRM, for the offline passphrase brute force.
+        Returns (nonce_c, nonce_s, confirm_c2s) or None if not captured yet."""
+        try:
+            nonce_c = bytes.fromhex(self.hello["c2s"]["nonce"])
+            nonce_s = bytes.fromhex(self.hello["s2c"]["nonce"])
+            confirm_c2s = self.confirm.get("c2s")
+            if confirm_c2s is None:
+                return None
+            return nonce_c, nonce_s, confirm_c2s
+        except (KeyError, ValueError, TypeError):
+            return None
 
     def analyze_direction(self, d: str) -> dict:
         return ca.analyze(self.captured_body(d))
@@ -354,11 +374,16 @@ class MitmProxy:
                     self.emit("stolen", dir=d, text=f"[{DIR_LABEL[d]}] read text: {parsed!r}")
                 elif kind == VOICE_START:
                     self.assembler[d].start(parsed)
+                    # let the attacker's GUI hear the intercepted voice live
+                    self.emit("voice_rx_start", dir=d, rate=parsed.get("rate", 16000),
+                              channels=parsed.get("channels", 1), name=parsed.get("name", "voice"))
                 elif kind == VOICE_CHUNK:
                     self.assembler[d].chunk(*parsed)
                     self.stolen_pcm[d] += parsed[2]          # keep the sender's real voice samples
+                    self.emit("voice_rx_chunk", dir=d, pcm=parsed[2])
                 elif kind == VOICE_END:
                     info = self.assembler[d].end(*parsed)
+                    self.emit("voice_rx_end", dir=d)
                     if info:
                         self.emit("stolen", dir=d,
                                   text=f"[{DIR_LABEL[d]}] stole full voice message -> {info['path']}")

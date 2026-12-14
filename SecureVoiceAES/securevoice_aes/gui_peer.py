@@ -15,8 +15,8 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 import numpy as np
 
-from . import CHANNELS, DEFAULT_PORT, SAMPLE_RATE, SAMPLE_WIDTH
-from .audio import Recorder, audio_available, play_pcm, stop_playback
+from . import CHANNELS, CHUNK_BYTES, DEFAULT_PORT, SAMPLE_RATE, SAMPLE_WIDTH
+from .audio import Player, Recorder, audio_available, play_pcm, stop_playback
 from .peer import Peer
 from .protocol import load_wav
 
@@ -71,6 +71,12 @@ class PeerApp:
         self.recorder: Recorder | None = None
         self.rec_buf = bytearray()
         self.pending_pcm: bytes | None = None
+        # --- live call (real-time streaming, phone-like) ---
+        self.call_recorder: Recorder | None = None   # sender: mic -> stream
+        self.call_stream = None                       # sender: the open VoiceStream
+        self.call_chunks = 0
+        self.player = Player()                        # receiver: live playback of incoming voice
+        self._live_rx = False                         # receiver: a live stream is playing
         self.received: list[dict] = []
         self._wave_cols: list[float] = []   # live waveform column heights (0..1)
         self._rec_drawn = 0                 # bytes of rec_buf already turned into a column
@@ -202,6 +208,25 @@ class PeerApp:
         e.bind("<Return>", lambda _e: self._send_text())
         ttk.Button(txt, text="Send text", command=self._send_text).pack(side="left")
 
+        # ---- Live call: real-time encrypted voice streaming (phone-like) ----
+        callf = ttk.LabelFrame(right, text="📞 Live call (real-time encrypted streaming)", padding=8)
+        callf.pack(fill="x", pady=(8, 0))
+        crow = ttk.Frame(callf)
+        crow.pack(fill="x")
+        if self.role == "client":
+            self.call_btn = ttk.Button(crow, text="📞 Start live call", command=self._toggle_call)
+            self.call_btn.pack(side="left")
+            if not audio_available():
+                self.call_btn.configure(state="disabled")
+            self.call_lbl = ttk.Label(crow, text="not on a call", padding=(8, 0))
+            self.call_lbl.pack(side="left")
+        else:
+            self.live_play_var = tk.BooleanVar(self.root, value=True)
+            ttk.Checkbutton(crow, text="🔊 Play incoming voice live (call mode)",
+                            variable=self.live_play_var).pack(side="left")
+            self.call_lbl = ttk.Label(callf, text="waiting for a call...", padding=(0, 4))
+            self.call_lbl.pack(anchor="w")
+
         rec = ttk.LabelFrame(right, text="4. Received (decrypted) messages - double-click to play", padding=8)
         rec.pack(fill="x", pady=(8, 0))
         cols = ("from", "seconds", "chunks", "integrity", "file")
@@ -246,6 +271,13 @@ class PeerApp:
             self._update_mic_meter()
             if secs >= MAX_SECONDS:
                 self._toggle_record()
+        elif self.call_recorder is not None:
+            # live call in progress: drive the same mic meter + waveform
+            secs = len(self.rec_buf) / (SAMPLE_RATE * SAMPLE_WIDTH)
+            self.call_lbl.configure(
+                text=f"● on call - streaming live  {secs:4.1f} s  ({self.call_chunks} pkts)",
+                foreground="#b00020")
+            self._update_mic_meter()
         if self.peer:
             s = self.peer.stats
             self.stats_lbl.configure(text=f"packets sent {s['sent']} | received {s['received']} | "
@@ -274,9 +306,27 @@ class PeerApp:
         elif kind == "text_sent":
             self._log(f"💬 me: {d['text']}")
         elif kind == "voice_start":
-            self._log(f"Incoming voice message '{d['meta'].get('name')}' ...", "info")
+            meta = d["meta"]
+            self._log(f"Incoming voice message '{meta.get('name')}' ...", "info")
+            # receiver: open the speaker so chunks play live, like a phone call
+            if self.role == "server" and getattr(self, "live_play_var", None) and self.live_play_var.get():
+                try:
+                    self.player.start(meta.get("rate", SAMPLE_RATE), meta.get("channels", CHANNELS))
+                    self._live_rx = True
+                    self.call_lbl.configure(text=f"🔊 on call - playing '{meta.get('name')}' live",
+                                            foreground="#b00020")
+                except Exception as exc:
+                    self._live_rx = False
+                    self._log(f"live playback unavailable: {exc}", "alert")
+        elif kind == "voice_chunk":
+            if self._live_rx:
+                self.player.feed(d["pcm"])
         elif kind == "voice_end":
             ok = d["hash_ok"] and d["missing"] == 0
+            if self._live_rx:
+                self.player.finish()
+                self._live_rx = False
+                self.call_lbl.configure(text="call ended", foreground="#000")
             self.received.append(d)
             self.tree.insert("", "end", values=(d["meta"].get("name"), f"{d['seconds']:.1f}", d["chunks"],
                                                 "OK (SHA-256)" if ok else "INCOMPLETE",
@@ -320,6 +370,14 @@ class PeerApp:
             self.status.configure(text=f"LISTENING :{port}", foreground="#b26a00")
 
     def _disconnect(self, quiet=False):
+        if self.call_recorder is not None:          # end an in-progress live call first
+            self._toggle_call()
+        if self._live_rx:
+            try:
+                self.player.stop()
+            except Exception:
+                pass
+            self._live_rx = False
         if self.peer:
             self.peer.close()
             self.peer = None
@@ -433,6 +491,57 @@ class PeerApp:
             self._draw_static_wave(self.pending_pcm)
             self.progress["value"] = 0
 
+    def _toggle_call(self):
+        """Sender: start/stop a live phone-like call (mic streams straight to the peer)."""
+        if self.call_recorder is None:
+            if not self._require_conn():
+                return
+            name = f"{self.name_var.get().strip() or 'caller'}_live"
+            try:
+                self.call_stream = self.peer.begin_voice(name)   # sends VOICE_START now
+            except Exception as exc:
+                messagebox.showerror("Live call", f"Cannot start call: {exc}")
+                return
+            self.call_chunks = 0
+            self.rec_buf = bytearray()
+            self._reset_wave()
+
+            def on_chunk(pcm: bytes):
+                # push each mic chunk to the peer in real time, and feed the local meter
+                try:
+                    self.call_stream.push(pcm)
+                    self.call_chunks += 1
+                except Exception:
+                    pass
+                self.rec_buf.extend(pcm)
+
+            self.call_recorder = Recorder(on_chunk)
+            try:
+                self.call_recorder.start()
+            except Exception as exc:
+                self.call_recorder = None
+                try:
+                    self.call_stream.finish()
+                except Exception:
+                    pass
+                self.call_stream = None
+                messagebox.showerror("Microphone", str(exc))
+                return
+            self.call_btn.configure(text="■ End call")
+            self.call_lbl.configure(text="● on call - streaming live (encrypted)", foreground="#b00020")
+            self._log("Live call started - streaming encrypted voice in real time.", "info")
+        else:
+            self.call_recorder.stop()
+            self.call_recorder = None
+            try:
+                self.call_stream.finish()                        # sends VOICE_END (+ SHA-256)
+            except Exception:
+                pass
+            self.call_stream = None
+            self.call_btn.configure(text="📞 Start live call")
+            self.call_lbl.configure(text=f"call ended ({self.call_chunks} pkts streamed)", foreground="#000")
+            self._log("Live call ended.", "ok")
+
     def _load_wav(self):
         path = filedialog.askopenfilename(filetypes=[("WAV audio", "*.wav")])
         if not path:
@@ -505,6 +614,12 @@ class PeerApp:
     def _on_close(self):
         if self.recorder:
             self.recorder.stop()
+        if self.call_recorder:
+            self.call_recorder.stop()
+        try:
+            self.player.stop()
+        except Exception:
+            pass
         self._disconnect(quiet=True)
         self.root.destroy()
 

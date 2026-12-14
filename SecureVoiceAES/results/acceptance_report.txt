@@ -1,6 +1,6 @@
 ==========================================================================
  SecureVoiceAES - USER ACCEPTANCE TEST  (Sender -> MITM -> Receiver)
- Single algorithm: AES-256-GCM   |   2026-11-29 11:25:35
+ Single algorithm: AES-256-GCM   |   2026-12-07 18:33:36
 ==========================================================================
 
 UAT-1  One-minute encrypted voice, both directions
@@ -10,7 +10,7 @@ UAT-1  One-minute encrypted voice, both directions
   [PASS] MITM capture is random and unreadable  -- entropy 7.9999
 
 UAT-2  Passive cryptanalysis (MITM)
-  [PASS] AES-256 brute force is infeasible (ciphertext leaks nothing)  -- ~9.2e+63 years
+  [PASS] AES-256 brute force is infeasible (ciphertext leaks nothing)  -- ~1.5e+64 years
 
 UAT-3  Active attacks (MITM) - all must be rejected
   [PASS] Tampered packets rejected by the GCM tag  -- 3 rejected
